@@ -213,6 +213,7 @@ agent 配置文件位于：
 | `STATE_FILE` | 否 | `/var/lib/netquota-agent/state.json` | 本地累计状态文件。 |
 | `REQUEST_TIMEOUT` | 否 | `10` | 上报 Worker 的超时时间，单位秒。 |
 | `INCLUDE_HOSTNAME` | 否 | `true` | 是否在上报 payload 中包含 hostname。 |
+| `RELAY_CIDRS` | 否 | 空 | 跨区域中转入口（如 OCI 另一 region 的 NLB 经 DRG 远程对等）所在网段，逗号分隔。需要 iptables：发往这些网段的字节再计一次 upload，从这些网段收到的字节计一次 upload（中转 region 向本机的跨区出站同样计费）。payload 增加 `relay_extra_upload` / `relay_extra_out` / `relay_extra_in`。 |
 
 ### 计费模式
 
@@ -564,6 +565,7 @@ Important configuration:
 | `EXPIRE_AT` | Service expiration timestamp/date. |
 | `TOTAL_BYTES` | Total quota in bytes. |
 | `BILLING_MODE` | `both`, `upload`, or `download`. |
+| `RELAY_CIDRS` | Optional CIDRs of a cross-region relay ingress (e.g. OCI NLB over DRG peering). Bytes sent there count once more as upload; bytes received from there count once as upload. Needs iptables (mangle counting rules). |
 
 The GET endpoint is public by default. Keep `AUTH_TOKEN` secret and use a non-obvious `NODE_ID` if usage data should not be easy to discover.
 

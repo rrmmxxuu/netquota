@@ -35,3 +35,11 @@ BILLING_MODE=both
 STATE_FILE=/var/lib/netquota-agent/state.json
 REQUEST_TIMEOUT=10
 INCLUDE_HOSTNAME=true
+
+# Optional. Comma-separated CIDRs of a relay/ingress network whose traffic the
+# provider bills more than once (e.g. an OCI Network Load Balancer in another
+# region, reached over DRG remote peering). Needs iptables; adds counting-only
+# rules in the mangle table (comments netquota-relay / netquota-relay-in).
+# Bytes sent to these CIDRs are added to upload once more; bytes received from
+# them are added to upload once (the relay region pays egress towards us).
+# RELAY_CIDRS=10.78.0.0/16

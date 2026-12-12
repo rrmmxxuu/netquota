@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -39,6 +40,7 @@ class Config:
     expire_at: int
     billing_mode: str
     include_hostname: bool = True
+    relay_cidrs: Optional[List[str]] = None
 
 
 def utc_now() -> datetime:
@@ -145,6 +147,7 @@ def load_config(path: str = CONFIG_PATH) -> Config:
         expire_at=expire_at,
         billing_mode=billing_mode,
         include_hostname=parse_bool(raw.get("INCLUDE_HOSTNAME"), True),
+        relay_cidrs=[x.strip() for x in raw.get("RELAY_CIDRS", "").split(",") if x.strip()],
     )
 
 
@@ -224,6 +227,65 @@ def read_counters(interfaces: List[str]) -> Tuple[int, int]:
     return rx, tx
 
 
+RELAY_COMMENT = "netquota-relay"
+RELAY_IN_COMMENT = "netquota-relay-in"
+# (chain, address flag, comment): bytes sent to the relay VCN (we pay egress to it,
+# then the relay region pays egress to the client) and bytes received from it
+# (the relay region pays inter-region egress to us).
+RELAY_RULESETS = [
+    ("POSTROUTING", "-d", RELAY_COMMENT),
+    ("PREROUTING", "-s", RELAY_IN_COMMENT),
+]
+
+
+def _ipt(args: List[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(["iptables", "-w", "-t", "mangle"] + args, capture_output=True, text=True)
+
+
+def ensure_relay_rules(cidrs: List[str]) -> None:
+    """Counting-only rules (no target) for bytes to/from relay VCNs."""
+    for chain, flag, comment in RELAY_RULESETS:
+        for cidr in cidrs:
+            rule = [chain, flag, cidr, "-m", "comment", "--comment", comment]
+            if _ipt(["-C"] + rule).returncode != 0:
+                r = _ipt(["-A"] + rule)
+                if r.returncode != 0:
+                    raise RuntimeError(f"cannot add relay counter {chain} {cidr}: {r.stderr.strip()}")
+
+
+def _read_chain_counter(chain: str, comment: str, cidrs: List[str]) -> int:
+    r = _ipt(["-L", chain, "-v", "-x", "-n"])
+    if r.returncode != 0:
+        raise RuntimeError(f"cannot read relay counters: {r.stderr.strip()}")
+    total = 0
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if f"/* {comment} */" in line and len(parts) >= 2 and parts[1].isdigit():
+            if any(c in parts for c in cidrs):
+                total += int(parts[1])
+    return total
+
+
+def read_relay_counters(cfg: "Config") -> Tuple[int, int]:
+    """(bytes sent to, bytes received from) RELAY_CIDRS since the rules were created."""
+    if not cfg.relay_cidrs:
+        return 0, 0
+    ensure_relay_rules(cfg.relay_cidrs)
+    out = _read_chain_counter("POSTROUTING", RELAY_COMMENT, cfg.relay_cidrs)
+    inn = _read_chain_counter("PREROUTING", RELAY_IN_COMMENT, cfg.relay_cidrs)
+    return out, inn
+
+
+def _relay_delta(state: Dict, key: str, raw: int, same_boot: bool) -> int:
+    prev = state.get(key)
+    state[key] = raw
+    if prev is None:
+        return 0  # first run: start counting from now
+    if same_boot and raw >= int(prev):
+        return raw - int(prev)
+    return raw  # reboot or rules recreated
+
+
 def ensure_parent(path: str) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
 
@@ -293,6 +355,8 @@ def maybe_reset_window(state: Dict, cfg: Config, now: datetime, rx_raw: int, tx_
     if now.timestamp() >= state.get("next_reset_at", 0):
         state["acc_rx"] = 0
         state["acc_tx"] = 0
+        state["acc_relay_tx"] = 0
+        state["acc_relay_rx"] = 0
         state["last_reset_at"] = prev_sched
         state["next_reset_at"] = scheduled_next
         state["last_raw_rx"] = rx_raw
@@ -319,8 +383,23 @@ def apply_sample(state: Dict, cfg: Config, now: datetime) -> Dict:
         delta_rx = rx_raw
         delta_tx = tx_raw
 
+    # Relay traffic (OCI Chuncheon NLB via DRG/RPC) is billed more than once:
+    # - sent to the relay VCN: our inter-region egress (already in delta_tx) plus
+    #   the relay region's egress to the client -> count once more;
+    # - received from the relay VCN: the relay region's inter-region egress to
+    #   us (not in delta_tx at all) -> count once.
+    delta_relay = 0
+    if cfg.relay_cidrs:
+        same_boot = prev_boot == boot_id
+        out_raw, in_raw = read_relay_counters(cfg)
+        d_out = _relay_delta(state, "last_raw_relay_tx", out_raw, same_boot)
+        d_in = _relay_delta(state, "last_raw_relay_rx", in_raw, same_boot)
+        state["acc_relay_tx"] = int(state.get("acc_relay_tx", 0)) + d_out
+        state["acc_relay_rx"] = int(state.get("acc_relay_rx", 0)) + d_in
+        delta_relay = d_out + d_in
+
     state["acc_rx"] = int(state.get("acc_rx", 0)) + delta_rx
-    state["acc_tx"] = int(state.get("acc_tx", 0)) + delta_tx
+    state["acc_tx"] = int(state.get("acc_tx", 0)) + delta_tx + delta_relay
     state["last_raw_rx"] = rx_raw
     state["last_raw_tx"] = tx_raw
     state["boot_id"] = boot_id
@@ -368,6 +447,12 @@ def build_payload(state: Dict, cfg: Config) -> Dict:
         "raw_upload": raw_upload,
         "raw_download": raw_download,
     }
+    if cfg.relay_cidrs:
+        relay_out = int(state.get("acc_relay_tx", 0))
+        relay_in = int(state.get("acc_relay_rx", 0))
+        payload["relay_extra_upload"] = relay_out + relay_in
+        payload["relay_extra_out"] = relay_out
+        payload["relay_extra_in"] = relay_in
     if cfg.include_hostname:
         payload["hostname"] = socket.gethostname()
     return payload
